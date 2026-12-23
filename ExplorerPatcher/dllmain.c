@@ -4062,6 +4062,8 @@ LRESULT explorer_SendMessageW(HWND hWndx, UINT uMsg, WPARAM wParam, LPARAM lPara
 // "End Program" / "not responding" dialogs if the window is still there. Apps that hide to the notification area when
 // they are closed always hit that path. Here we ask the window to close ourselves, and end the process only once it is
 // clear that the app has hidden its window instead of exiting. Anything else is left to the original behavior.
+WINUSERAPI BOOL WINAPI EndTask(HWND hWnd, BOOL fShutDown, BOOL fForce); // Exported by user32.dll, but not declared in the Windows SDK
+
 #define EPENDTASK_POLL_INTERVAL 50   // How often to check what the app did with the close request
 #define EPENDTASK_CLOSE_TIMEOUT 3000 // How long to wait for the window to close or hide
 #define EPENDTASK_HIDDEN_GRACE 1000  // How long the window must stay hidden, so that apps that are exiting can finish
