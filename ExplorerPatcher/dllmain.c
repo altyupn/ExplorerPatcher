@@ -4067,6 +4067,8 @@ WINUSERAPI BOOL WINAPI EndTask(HWND hWnd, BOOL fShutDown, BOOL fForce); // Expor
 #define EPENDTASK_POLL_INTERVAL 50   // How often to check what the app did with the close request
 #define EPENDTASK_CLOSE_TIMEOUT 3000 // How long to wait for the window to close or hide
 #define EPENDTASK_HIDDEN_GRACE 1000  // How long the window must stay hidden, so that apps that are exiting can finish
+#define EPENDTASK_HIDDEN_GRACE_IDLE 300 // The same, for apps that aren't writing any files
+#define EPENDTASK_WRITE_IDLE 200     // How long the app must not have written anything to be considered idle
 
 // Records what the hook did in %APPDATA%\ExplorerPatcher\EndTask.log, to diagnose apps for which the legacy dialogs still
 // appear. Window titles are left out on purpose, because they can contain private information.
@@ -4441,6 +4443,24 @@ DWORD WINAPI EPEndTask_OriginalThreadProc(LPVOID lpParameter)
     return 0;
 }
 
+// Returns FALSE if it can't be determined
+BOOL EPEndTask_GetWriteCount(DWORD dwProcessId, ULONGLONG* pullWrites)
+{
+    BOOL bRet = FALSE;
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dwProcessId);
+    if (hProcess)
+    {
+        IO_COUNTERS counters;
+        if (GetProcessIoCounters(hProcess, &counters))
+        {
+            *pullWrites = counters.WriteOperationCount;
+            bRet = TRUE;
+        }
+        CloseHandle(hProcess);
+    }
+    return bRet;
+}
+
 BOOL EPEndTask_IsResponding(HWND hWnd)
 {
     DWORD_PTR dwResult = 0;
@@ -4500,6 +4520,9 @@ BOOL EPEndTask_Run(HWND hWnd, BOOL fShutDown, BOOL fForce)
 
     BOOL bHandled = FALSE;
     DWORD dwHiddenFor = 0;
+    DWORD dwNotWritingFor = 0;
+    ULONGLONG ullWrites = 0;
+    BOOL bWritesKnown = FALSE;
     ULONGLONG ullStart = GetTickCount64();
     for (DWORD dwElapsed = 0; dwElapsed < EPENDTASK_CLOSE_TIMEOUT + EPENDTASK_HIDDEN_GRACE; dwElapsed += EPENDTASK_POLL_INTERVAL)
     {
@@ -4517,6 +4540,8 @@ BOOL EPEndTask_Run(HWND hWnd, BOOL fShutDown, BOOL fForce)
                 EPEndTask_Log(L"  The window became visible again after %llu ms", GetTickCount64() - ullStart);
             }
             dwHiddenFor = 0;
+            dwNotWritingFor = 0;
+            bWritesKnown = FALSE;
             if (dwElapsed >= EPENDTASK_CLOSE_TIMEOUT)
             {
                 break;
@@ -4528,7 +4553,14 @@ BOOL EPEndTask_Run(HWND hWnd, BOOL fShutDown, BOOL fForce)
             EPEndTask_Log(L"  The window was hidden after %llu ms", GetTickCount64() - ullStart);
         }
         dwHiddenFor += EPENDTASK_POLL_INTERVAL;
-        if (dwHiddenFor < EPENDTASK_HIDDEN_GRACE)
+        // Don't keep the user waiting for the whole grace period if the app isn't saving anything
+        ULONGLONG ullNewWrites = 0;
+        BOOL bNewWritesKnown = EPEndTask_GetWriteCount(dwProcessId, &ullNewWrites);
+        dwNotWritingFor = bWritesKnown && bNewWritesKnown && ullNewWrites == ullWrites ? dwNotWritingFor + EPENDTASK_POLL_INTERVAL : 0;
+        ullWrites = ullNewWrites;
+        bWritesKnown = bNewWritesKnown;
+        BOOL bIdle = dwHiddenFor >= EPENDTASK_HIDDEN_GRACE_IDLE && dwNotWritingFor >= EPENDTASK_WRITE_IDLE;
+        if (dwHiddenFor < EPENDTASK_HIDDEN_GRACE && !bIdle)
         {
             continue;
         }
@@ -4539,7 +4571,7 @@ BOOL EPEndTask_Run(HWND hWnd, BOOL fShutDown, BOOL fForce)
             && !IsWindowVisible(hWnd))
         {
             BOOL bTerminated = TerminateProcess(hProcess, 1);
-            EPEndTask_Log(L"  RESULT: the app hid its window, TerminateProcess returned %d (error %lu)", bTerminated, bTerminated ? 0 : GetLastError());
+            EPEndTask_Log(L"  RESULT: the app hid its window, TerminateProcess returned %d (error %lu) after %llu ms", bTerminated, bTerminated ? 0 : GetLastError(), GetTickCount64() - ullStart);
         }
         else
         {
