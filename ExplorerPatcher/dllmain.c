@@ -4283,6 +4283,32 @@ BOOL EPEndTask_IsSupportedWindow(HWND hWnd, DWORD dwProcessId)
         && wcscmp(wszClassName, L"Ghost");
 }
 
+typedef struct _EPEndTaskOriginalParams
+{
+    HWND hWnd;
+    BOOL fShutDown;
+    BOOL fForce;
+    BOOL bRet;
+} EPEndTaskOriginalParams;
+
+DWORD WINAPI EPEndTask_OriginalThreadProc(LPVOID lpParameter)
+{
+    EPEndTaskOriginalParams* pParams = (EPEndTaskOriginalParams*)lpParameter;
+    pParams->bRet = EndTask(pParams->hWnd, pParams->fShutDown, pParams->fForce);
+    return 0;
+}
+
+BOOL EPEndTask_IsResponding(HWND hWnd)
+{
+    DWORD_PTR dwResult = 0;
+    SetLastError(ERROR_SUCCESS);
+    if (SendMessageTimeoutW(hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, &dwResult))
+    {
+        return TRUE;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED && !IsHungAppWindow(hWnd);
+}
+
 BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
 {
     DWORD dwProcessId = 0;
@@ -4299,11 +4325,24 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
         return EPEndTask_CallOriginal(L"OpenProcess failed", GetLastError(), hWnd, fShutDown, fForce);
     }
 
+    // Explorer isn't allowed to send messages to apps that run as administrator, but EndTask() can still ask them to close.
+    // It blocks until the app closes or the user answers its dialog, so run it on another thread. If the app hides its
+    // window, then the process is ended before EndTask() gets to show the dialog.
+    HANDLE hOriginalThread = NULL;
+    EPEndTaskOriginalParams originalParams = { hWnd, fShutDown, fForce, FALSE };
     if (!PostMessageW(hWnd, WM_CLOSE, 0, 0))
     {
         DWORD dwError = GetLastError();
-        CloseHandle(hProcess);
-        return EPEndTask_CallOriginal(L"posting WM_CLOSE failed", dwError, hWnd, fShutDown, fForce);
+        if (dwError == ERROR_ACCESS_DENIED)
+        {
+            hOriginalThread = CreateThread(NULL, 0, EPEndTask_OriginalThreadProc, &originalParams, 0, NULL);
+        }
+        if (!hOriginalThread)
+        {
+            CloseHandle(hProcess);
+            return EPEndTask_CallOriginal(L"posting WM_CLOSE failed", dwError, hWnd, fShutDown, fForce);
+        }
+        EPEndTask_Log(L"  Posting WM_CLOSE was denied, asking the app to close through the original EndTask");
     }
 
     BOOL bHandled = FALSE;
@@ -4341,9 +4380,8 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
             continue;
         }
         // An app that sits in the notification area still answers messages, unlike one that is busy shutting down
-        DWORD_PTR dwResult = 0;
         if (!EPEndTask_HasOtherWindows(hWnd, dwProcessId)
-            && SendMessageTimeoutW(hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, &dwResult)
+            && EPEndTask_IsResponding(hWnd)
             && EPEndTask_IsSameWindow(hWnd, dwProcessId)
             && !IsWindowVisible(hWnd))
         {
@@ -4357,6 +4395,21 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
         }
         bHandled = TRUE;
         break;
+    }
+
+    if (hOriginalThread)
+    {
+        // Never end the process from here on, because the app may be asking whether to save
+        if (!bHandled)
+        {
+            EPEndTask_LogWindows(L"after waiting", dwProcessId);
+            EPEndTask_Log(L"  RESULT: the window is still visible, left to the original EndTask");
+        }
+        CloseHandle(hProcess);
+        WaitForSingleObject(hOriginalThread, INFINITE);
+        CloseHandle(hOriginalThread);
+        EPEndTask_Log(L"  The original EndTask returned %d after %llu ms", originalParams.bRet, GetTickCount64() - ullStart);
+        return bHandled ? TRUE : originalParams.bRet;
     }
 
     if (!bHandled && (!IsWindowEnabled(hWnd) || EPEndTask_HasOtherWindows(hWnd, dwProcessId)))
