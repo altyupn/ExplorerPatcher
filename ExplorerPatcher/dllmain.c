@@ -4283,6 +4283,149 @@ BOOL EPEndTask_IsSupportedWindow(HWND hWnd, DWORD dwProcessId)
         && wcscmp(wszClassName, L"Ghost");
 }
 
+// Records which processes and console windows appear while an app is being closed, to find out what makes a console window
+// flash on the screen
+#define EPENDTASK_MONITOR_INTERVAL 15
+#define EPENDTASK_MONITOR_TIMEOUT 10000
+#define EPENDTASK_MONITOR_LINGER 1500 // How long to keep looking after End task is done
+#define EPENDTASK_MONITOR_MAX_PROCESSES 4096
+#define EPENDTASK_MONITOR_MAX_CONSOLES 64
+
+typedef struct _EPEndTaskMonitor
+{
+    HANDLE hStopEvent;
+    HANDLE hThread;
+    BOOL bLog;
+    DWORD cProcesses;
+    DWORD cConsoles;
+    DWORD rgProcesses[EPENDTASK_MONITOR_MAX_PROCESSES];
+    DWORD rgNewProcesses[EPENDTASK_MONITOR_MAX_PROCESSES];
+    HWND rgConsoles[EPENDTASK_MONITOR_MAX_CONSOLES];
+} EPEndTaskMonitor;
+
+BOOL CALLBACK EPEndTask_MonitorWindowProc(HWND hWnd, LPARAM lParam)
+{
+    EPEndTaskMonitor* pMonitor = (EPEndTaskMonitor*)lParam;
+    WCHAR wszClassName[64];
+    if (!IsWindowVisible(hWnd)
+        || !GetClassNameW(hWnd, wszClassName, ARRAYSIZE(wszClassName))
+        || (wcscmp(wszClassName, L"ConsoleWindowClass") && wcscmp(wszClassName, L"CASCADIA_HOSTING_WINDOW_CLASS")))
+    {
+        return TRUE;
+    }
+    for (DWORD i = 0; i < pMonitor->cConsoles; i++)
+    {
+        if (pMonitor->rgConsoles[i] == hWnd)
+        {
+            return TRUE;
+        }
+    }
+    if (pMonitor->cConsoles >= EPENDTASK_MONITOR_MAX_CONSOLES)
+    {
+        return FALSE;
+    }
+    pMonitor->rgConsoles[pMonitor->cConsoles++] = hWnd;
+    if (pMonitor->bLog)
+    {
+        DWORD dwProcessId = 0;
+        GetWindowThreadProcessId(hWnd, &dwProcessId);
+        EPEndTask_Log(L"  [monitor] console window appeared: hwnd=%p class=%s pid=%lu", hWnd, wszClassName, dwProcessId);
+    }
+    return TRUE;
+}
+
+void EPEndTask_MonitorPoll(EPEndTaskMonitor* pMonitor)
+{
+    EnumWindows(EPEndTask_MonitorWindowProc, (LPARAM)pMonitor);
+
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnapshot == INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+    DWORD cNewProcesses = 0;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    for (BOOL bOk = Process32FirstW(hSnapshot, &pe); bOk && cNewProcesses < EPENDTASK_MONITOR_MAX_PROCESSES; bOk = Process32NextW(hSnapshot, &pe))
+    {
+        pMonitor->rgNewProcesses[cNewProcesses++] = pe.th32ProcessID;
+        if (!pMonitor->bLog)
+        {
+            continue;
+        }
+        BOOL bKnown = FALSE;
+        for (DWORD i = 0; i < pMonitor->cProcesses && !bKnown; i++)
+        {
+            bKnown = pMonitor->rgProcesses[i] == pe.th32ProcessID;
+        }
+        if (!bKnown)
+        {
+            EPEndTask_Log(L"  [monitor] process started: %s pid=%lu parent=%lu", pe.szExeFile, pe.th32ProcessID, pe.th32ParentProcessID);
+        }
+    }
+    CloseHandle(hSnapshot);
+    memcpy(pMonitor->rgProcesses, pMonitor->rgNewProcesses, cNewProcesses * sizeof(DWORD));
+    pMonitor->cProcesses = cNewProcesses;
+}
+
+DWORD WINAPI EPEndTask_MonitorThreadProc(LPVOID lpParameter)
+{
+    EPEndTaskMonitor* pMonitor = (EPEndTaskMonitor*)lpParameter;
+    ULONGLONG ullEnd = GetTickCount64() + EPENDTASK_MONITOR_TIMEOUT;
+    BOOL bStopping = FALSE;
+    while (GetTickCount64() < ullEnd)
+    {
+        EPEndTask_MonitorPoll(pMonitor);
+        if (bStopping)
+        {
+            Sleep(EPENDTASK_MONITOR_INTERVAL);
+        }
+        else if (WaitForSingleObject(pMonitor->hStopEvent, EPENDTASK_MONITOR_INTERVAL) != WAIT_TIMEOUT)
+        {
+            bStopping = TRUE;
+            ullEnd = GetTickCount64() + EPENDTASK_MONITOR_LINGER;
+        }
+    }
+    return 0;
+}
+
+void EPEndTask_StopMonitor(EPEndTaskMonitor* pMonitor)
+{
+    if (!pMonitor)
+    {
+        return;
+    }
+    if (pMonitor->hThread)
+    {
+        SetEvent(pMonitor->hStopEvent);
+        WaitForSingleObject(pMonitor->hThread, INFINITE);
+        CloseHandle(pMonitor->hThread);
+    }
+    if (pMonitor->hStopEvent)
+    {
+        CloseHandle(pMonitor->hStopEvent);
+    }
+    free(pMonitor);
+}
+
+EPEndTaskMonitor* EPEndTask_StartMonitor()
+{
+    EPEndTaskMonitor* pMonitor = (EPEndTaskMonitor*)calloc(1, sizeof(EPEndTaskMonitor));
+    if (!pMonitor)
+    {
+        return NULL;
+    }
+    // Remember what is already there, so that only new processes and windows are recorded
+    EPEndTask_MonitorPoll(pMonitor);
+    pMonitor->bLog = TRUE;
+    pMonitor->hStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (pMonitor->hStopEvent)
+    {
+        pMonitor->hThread = CreateThread(NULL, 0, EPEndTask_MonitorThreadProc, pMonitor, 0, NULL);
+    }
+    return pMonitor;
+}
+
 typedef struct _EPEndTaskOriginalParams
 {
     HWND hWnd;
@@ -4309,7 +4452,7 @@ BOOL EPEndTask_IsResponding(HWND hWnd)
     return GetLastError() == ERROR_ACCESS_DENIED && !IsHungAppWindow(hWnd);
 }
 
-BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
+BOOL EPEndTask_Run(HWND hWnd, BOOL fShutDown, BOOL fForce)
 {
     DWORD dwProcessId = 0;
     GetWindowThreadProcessId(hWnd, &dwProcessId);
@@ -4325,7 +4468,8 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
         return EPEndTask_CallOriginal(L"OpenProcess failed", GetLastError(), hWnd, fShutDown, fForce);
     }
 
-    // Explorer isn't allowed to send messages to apps that run as administrator, but EndTask() can still ask them to close.
+    // Explorer isn't allowed to post WM_CLOSE to apps that run as administrator. Try what "Close window" on the taskbar does
+    // instead, and if that isn't allowed either, let EndTask() ask the app to close.
     // It blocks until the app closes or the user answers its dialog, so run it on another thread. If the app hides its
     // window, then the process is ended before EndTask() gets to show the dialog.
     HANDLE hOriginalThread = NULL;
@@ -4333,16 +4477,25 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
     if (!PostMessageW(hWnd, WM_CLOSE, 0, 0))
     {
         DWORD dwError = GetLastError();
+        BOOL bPosted = FALSE;
         if (dwError == ERROR_ACCESS_DENIED)
+        {
+            bPosted = PostMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+            EPEndTask_Log(L"  Posting WM_CLOSE was denied, posting SC_CLOSE returned %d (error %lu)", bPosted, bPosted ? 0 : GetLastError());
+        }
+        if (dwError == ERROR_ACCESS_DENIED && !bPosted)
         {
             hOriginalThread = CreateThread(NULL, 0, EPEndTask_OriginalThreadProc, &originalParams, 0, NULL);
         }
-        if (!hOriginalThread)
+        if (!bPosted && !hOriginalThread)
         {
             CloseHandle(hProcess);
             return EPEndTask_CallOriginal(L"posting WM_CLOSE failed", dwError, hWnd, fShutDown, fForce);
         }
-        EPEndTask_Log(L"  Posting WM_CLOSE was denied, asking the app to close through the original EndTask");
+        if (hOriginalThread)
+        {
+            EPEndTask_Log(L"  Asking the app to close through the original EndTask");
+        }
     }
 
     BOOL bHandled = FALSE;
@@ -4427,6 +4580,14 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
     }
     EPEndTask_LogWindows(L"after waiting", dwProcessId);
     return EPEndTask_CallOriginal(L"the window is still visible after WM_CLOSE", 0, hWnd, fShutDown, fForce);
+}
+
+BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
+{
+    EPEndTaskMonitor* pMonitor = EPEndTask_StartMonitor();
+    BOOL bRet = EPEndTask_Run(hWnd, fShutDown, fForce);
+    EPEndTask_StopMonitor(pMonitor);
+    return bRet;
 }
 #endif
 #pragma endregion
