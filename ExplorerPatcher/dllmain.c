@@ -4056,6 +4056,156 @@ LRESULT explorer_SendMessageW(HWND hWndx, UINT uMsg, WPARAM wParam, LPARAM lPara
 #pragma endregion
 
 
+#pragma region "Make End task on the taskbar close apps that hide to the notification area"
+#if WITH_MAIN_PATCHER
+// ep_taskbar implements "End task" with user32!EndTask(), which asks the window to close and then shows the legacy
+// "End Program" / "not responding" dialogs if the window is still there. Apps that hide to the notification area when
+// they are closed always hit that path. Here we ask the window to close ourselves, and end the process only once it is
+// clear that the app has hidden its window instead of exiting. Anything else is left to the original behavior.
+#define EPENDTASK_POLL_INTERVAL 50   // How often to check what the app did with the close request
+#define EPENDTASK_CLOSE_TIMEOUT 3000 // How long to wait for the window to close or hide
+#define EPENDTASK_HIDDEN_GRACE 1000  // How long the window must stay hidden, so that apps that are exiting can finish
+
+typedef struct _EPEndTaskOtherWindows
+{
+    HWND hWndTarget;
+    DWORD dwProcessId;
+    BOOL bFound;
+} EPEndTaskOtherWindows;
+
+BOOL CALLBACK EPEndTask_FindOtherWindowProc(HWND hWnd, LPARAM lParam)
+{
+    EPEndTaskOtherWindows* pData = (EPEndTaskOtherWindows*)lParam;
+    DWORD dwProcessId = 0;
+    GetWindowThreadProcessId(hWnd, &dwProcessId);
+    if (dwProcessId != pData->dwProcessId || hWnd == pData->hWndTarget || !IsWindowVisible(hWnd))
+    {
+        return TRUE;
+    }
+    // Only count windows that the user can interact with, not overlays and other helper windows
+    if ((GetWindowLongPtrW(hWnd, GWL_EXSTYLE) & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0)
+    {
+        return TRUE;
+    }
+    RECT rc;
+    if (!GetWindowRect(hWnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top)
+    {
+        return TRUE;
+    }
+    DWORD dwCloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, &dwCloaked, sizeof(dwCloaked))) && dwCloaked)
+    {
+        return TRUE;
+    }
+    pData->bFound = TRUE;
+    return FALSE;
+}
+
+BOOL EPEndTask_HasOtherWindows(HWND hWnd, DWORD dwProcessId)
+{
+    EPEndTaskOtherWindows data;
+    data.hWndTarget = hWnd;
+    data.dwProcessId = dwProcessId;
+    data.bFound = FALSE;
+    EnumWindows(EPEndTask_FindOtherWindowProc, (LPARAM)&data);
+    return data.bFound;
+}
+
+BOOL EPEndTask_IsSameWindow(HWND hWnd, DWORD dwProcessId)
+{
+    DWORD dwCurrentProcessId = 0;
+    return IsWindow(hWnd) && GetWindowThreadProcessId(hWnd, &dwCurrentProcessId) && dwCurrentProcessId == dwProcessId;
+}
+
+BOOL EPEndTask_IsSupportedWindow(HWND hWnd, DWORD dwProcessId)
+{
+    if (!dwProcessId || dwProcessId == GetCurrentProcessId() || IsHungAppWindow(hWnd))
+    {
+        return FALSE;
+    }
+    WCHAR wszClassName[64];
+    if (!GetClassNameW(hWnd, wszClassName, ARRAYSIZE(wszClassName)))
+    {
+        return FALSE;
+    }
+    // The process that owns these windows is not the app that the user sees
+    return wcscmp(wszClassName, L"ApplicationFrameWindow")
+        && wcscmp(wszClassName, L"Windows.UI.Core.CoreWindow")
+        && wcscmp(wszClassName, L"ConsoleWindowClass")
+        && wcscmp(wszClassName, L"Ghost");
+}
+
+BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
+{
+    DWORD dwProcessId = 0;
+    GetWindowThreadProcessId(hWnd, &dwProcessId);
+    if (!EPEndTask_IsSupportedWindow(hWnd, dwProcessId))
+    {
+        return EndTask(hWnd, fShutDown, fForce);
+    }
+
+    HANDLE hProcess = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, dwProcessId);
+    if (!hProcess)
+    {
+        return EndTask(hWnd, fShutDown, fForce);
+    }
+
+    if (!PostMessageW(hWnd, WM_CLOSE, 0, 0))
+    {
+        CloseHandle(hProcess);
+        return EndTask(hWnd, fShutDown, fForce);
+    }
+
+    BOOL bHandled = FALSE;
+    DWORD dwHiddenFor = 0;
+    for (DWORD dwElapsed = 0; dwElapsed < EPENDTASK_CLOSE_TIMEOUT + EPENDTASK_HIDDEN_GRACE; dwElapsed += EPENDTASK_POLL_INTERVAL)
+    {
+        if (WaitForSingleObject(hProcess, EPENDTASK_POLL_INTERVAL) == WAIT_OBJECT_0 || !EPEndTask_IsSameWindow(hWnd, dwProcessId))
+        {
+            // The app has exited, or it has really closed the window and may still be saving its state
+            bHandled = TRUE;
+            break;
+        }
+        if (IsWindowVisible(hWnd))
+        {
+            dwHiddenFor = 0;
+            if (dwElapsed >= EPENDTASK_CLOSE_TIMEOUT)
+            {
+                break;
+            }
+            continue;
+        }
+        dwHiddenFor += EPENDTASK_POLL_INTERVAL;
+        if (dwHiddenFor < EPENDTASK_HIDDEN_GRACE)
+        {
+            continue;
+        }
+        // An app that sits in the notification area still answers messages, unlike one that is busy shutting down
+        DWORD_PTR dwResult = 0;
+        if (!EPEndTask_HasOtherWindows(hWnd, dwProcessId)
+            && SendMessageTimeoutW(hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, &dwResult)
+            && EPEndTask_IsSameWindow(hWnd, dwProcessId)
+            && !IsWindowVisible(hWnd))
+        {
+            TerminateProcess(hProcess, 1);
+        }
+        bHandled = TRUE;
+        break;
+    }
+
+    if (!bHandled && (!IsWindowEnabled(hWnd) || EPEndTask_HasOtherWindows(hWnd, dwProcessId)))
+    {
+        // The app is most likely asking whether to save, so leave the decision to the user
+        bHandled = TRUE;
+    }
+
+    CloseHandle(hProcess);
+    return bHandled ? TRUE : EndTask(hWnd, fShutDown, fForce);
+}
+#endif
+#pragma endregion
+
+
 #pragma region "Set up taskbar button hooks, implement Weather widget"
 #if WITH_MAIN_PATCHER
 
@@ -11694,6 +11844,7 @@ DWORD Inject(BOOL bIsExplorer)
         }
 
         VnPatchIAT(hMyTaskbar, "user32.dll", "DeleteMenu", explorer_DeleteMenu);
+        VnPatchIAT(hMyTaskbar, "user32.dll", "EndTask", EPTaskbar_EndTaskHook);
         VnPatchIAT(hMyTaskbar, "user32.dll", "LoadMenuW", explorer_LoadMenuW);
         VnPatchIAT(hMyTaskbar, "user32.dll", "SendMessageW", explorer_SendMessageW);
         VnPatchIAT(hMyTaskbar, "user32.dll", "SetRect", explorer_SetRect);
