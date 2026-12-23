@@ -21,6 +21,10 @@ extern HMODULE hModule;
 #define UPDATE_POLICY_MANUAL 2
 #define UPDATE_POLICY_DEFAULT UPDATE_POLICY_NOTIFY
 
+// This fork is built from source, so its hash never matches the official release and the automatic check would always
+// offer to replace it. Checking manually from Properties still works. Set to 1 to restore the automatic check.
+#define UPDATES_AUTOMATIC_CHECK 0
+
 #define UPDATES_OP_DEFAULT 0
 #define UPDATES_OP_CHECK 1
 #define UPDATES_OP_INSTALL 2

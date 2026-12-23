@@ -1397,7 +1397,7 @@ DWORD CheckForUpdatesThread(LPVOID params)
                 RegCloseKey(hKey);
             }
         }
-        if (dwUpdatePolicy != UPDATE_POLICY_MANUAL)
+        if (UPDATES_AUTOMATIC_CHECK && dwUpdatePolicy != UPDATE_POLICY_MANUAL)
         {
             InstallUpdatesIfAvailable(hModule, toastData.Get(), UPDATES_OP_DEFAULT, bAllocConsole, dwUpdatePolicy);
         }

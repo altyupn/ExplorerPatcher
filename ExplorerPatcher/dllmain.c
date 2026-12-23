@@ -4068,6 +4068,152 @@ WINUSERAPI BOOL WINAPI EndTask(HWND hWnd, BOOL fShutDown, BOOL fForce); // Expor
 #define EPENDTASK_CLOSE_TIMEOUT 3000 // How long to wait for the window to close or hide
 #define EPENDTASK_HIDDEN_GRACE 1000  // How long the window must stay hidden, so that apps that are exiting can finish
 
+// Records what the hook did in %APPDATA%\ExplorerPatcher\EndTask.log, to diagnose apps for which the legacy dialogs still
+// appear. Window titles are left out on purpose, because they can contain private information.
+#define EPENDTASK_LOG_MAX_SIZE (512 * 1024)
+
+BOOL EPEndTask_GetLogPath(WCHAR* wszPath, DWORD cchPath)
+{
+    WCHAR wszAppData[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, SHGFP_TYPE_CURRENT, wszAppData)))
+    {
+        return FALSE;
+    }
+    return _snwprintf_s(wszPath, cchPath, _TRUNCATE, L"%s%s\\EndTask.log", wszAppData, _T(APP_RELATIVE_PATH)) > 0;
+}
+
+void EPEndTask_Log(const WCHAR* wszFormat, ...)
+{
+    DWORD dwLastError = GetLastError();
+
+    WCHAR wszMessage[768];
+    va_list args;
+    va_start(args, wszFormat);
+    _vsnwprintf_s(wszMessage, ARRAYSIZE(wszMessage), _TRUNCATE, wszFormat, args);
+    va_end(args);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    WCHAR wszLine[900];
+    _snwprintf_s(
+        wszLine, ARRAYSIZE(wszLine), _TRUNCATE, L"%04d-%02d-%02d %02d:%02d:%02d.%03d [%lu] %s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentThreadId(), wszMessage
+    );
+
+    char szLine[2700];
+    int cbLine = WideCharToMultiByte(CP_UTF8, 0, wszLine, -1, szLine, sizeof(szLine), NULL, NULL);
+    WCHAR wszPath[MAX_PATH];
+    if (cbLine > 1 && EPEndTask_GetLogPath(wszPath, ARRAYSIZE(wszPath)))
+    {
+        HANDLE hFile = CreateFileW(
+            wszPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL
+        );
+        if (hFile != INVALID_HANDLE_VALUE)
+        {
+            DWORD dwWritten = 0;
+            WriteFile(hFile, szLine, cbLine - 1, &dwWritten, NULL);
+            CloseHandle(hFile);
+        }
+    }
+
+    SetLastError(dwLastError);
+}
+
+void EPEndTask_LogStartup(BOOL bHookInstalled)
+{
+    WCHAR wszPath[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (EPEndTask_GetLogPath(wszPath, ARRAYSIZE(wszPath))
+        && GetFileAttributesExW(wszPath, GetFileExInfoStandard, &fad)
+        && (fad.nFileSizeHigh || fad.nFileSizeLow > EPENDTASK_LOG_MAX_SIZE))
+    {
+        DeleteFileW(wszPath);
+    }
+    EPEndTask_Log(
+        L"=== Explorer started, pid=%lu, OS build %lu.%lu, EndTask hook %s ===",
+        GetCurrentProcessId(), global_rovi.dwBuildNumber, global_ubr, bHookInstalled ? L"installed" : L"NOT INSTALLED"
+    );
+}
+
+BOOL CALLBACK EPEndTask_LogWindowProc(HWND hWnd, LPARAM lParam)
+{
+    DWORD dwProcessId = 0;
+    GetWindowThreadProcessId(hWnd, &dwProcessId);
+    if (dwProcessId != (DWORD)lParam)
+    {
+        return TRUE;
+    }
+    WCHAR wszClassName[64];
+    wszClassName[0] = 0;
+    GetClassNameW(hWnd, wszClassName, ARRAYSIZE(wszClassName));
+    RECT rc = { 0 };
+    GetWindowRect(hWnd, &rc);
+    DWORD dwCloaked = 0;
+    DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, &dwCloaked, sizeof(dwCloaked));
+    EPEndTask_Log(
+        L"    hwnd=%p class=%s visible=%d enabled=%d iconic=%d cloaked=%lu exstyle=0x%08lx owner=%p size=%ldx%ld",
+        hWnd, wszClassName, IsWindowVisible(hWnd), IsWindowEnabled(hWnd), IsIconic(hWnd), dwCloaked,
+        (DWORD)GetWindowLongPtrW(hWnd, GWL_EXSTYLE), GetWindow(hWnd, GW_OWNER), rc.right - rc.left, rc.bottom - rc.top
+    );
+    return TRUE;
+}
+
+void EPEndTask_LogWindows(const WCHAR* wszWhen, DWORD dwProcessId)
+{
+    EPEndTask_Log(L"  Windows of the process %s:", wszWhen);
+    EnumWindows(EPEndTask_LogWindowProc, (LPARAM)dwProcessId);
+}
+
+void EPEndTask_LogTarget(HWND hWnd, DWORD dwProcessId, BOOL fShutDown, BOOL fForce)
+{
+    WCHAR wszImagePath[MAX_PATH];
+    wcscpy_s(wszImagePath, ARRAYSIZE(wszImagePath), L"?");
+    DWORD dwQueryError = 0;
+    int nElevated = -1; // Unknown
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dwProcessId);
+    if (hProcess)
+    {
+        DWORD cchImagePath = ARRAYSIZE(wszImagePath);
+        if (!QueryFullProcessImageNameW(hProcess, 0, wszImagePath, &cchImagePath))
+        {
+            dwQueryError = GetLastError();
+            wcscpy_s(wszImagePath, ARRAYSIZE(wszImagePath), L"?");
+        }
+        HANDLE hToken = NULL;
+        if (OpenProcessToken(hProcess, TOKEN_QUERY, &hToken))
+        {
+            TOKEN_ELEVATION elevation = { 0 };
+            DWORD dwSize = 0;
+            if (GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &dwSize))
+            {
+                nElevated = elevation.TokenIsElevated != 0;
+            }
+            CloseHandle(hToken);
+        }
+        CloseHandle(hProcess);
+    }
+    else
+    {
+        dwQueryError = GetLastError();
+    }
+    EPEndTask_Log(
+        L"End task: hwnd=%p pid=%lu exe=%s elevated=%d queryError=%lu hung=%d fShutDown=%d fForce=%d",
+        hWnd, dwProcessId, PathFindFileNameW(wszImagePath), nElevated, dwQueryError, IsHungAppWindow(hWnd), fShutDown, fForce
+    );
+    if (dwProcessId)
+    {
+        EPEndTask_LogWindows(L"before closing", dwProcessId);
+    }
+}
+
+BOOL EPEndTask_CallOriginal(const WCHAR* wszReason, DWORD dwError, HWND hWnd, BOOL fShutDown, BOOL fForce)
+{
+    EPEndTask_Log(L"  RESULT: calling the original EndTask, because %s (error %lu)", wszReason, dwError);
+    BOOL bRet = EndTask(hWnd, fShutDown, fForce);
+    EPEndTask_Log(L"  The original EndTask returned %d", bRet);
+    return bRet;
+}
+
 typedef struct _EPEndTaskOtherWindows
 {
     HWND hWndTarget;
@@ -4141,41 +4287,53 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
 {
     DWORD dwProcessId = 0;
     GetWindowThreadProcessId(hWnd, &dwProcessId);
+    EPEndTask_LogTarget(hWnd, dwProcessId, fShutDown, fForce);
     if (!EPEndTask_IsSupportedWindow(hWnd, dwProcessId))
     {
-        return EndTask(hWnd, fShutDown, fForce);
+        return EPEndTask_CallOriginal(L"the window is not supported or is hung", 0, hWnd, fShutDown, fForce);
     }
 
     HANDLE hProcess = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, dwProcessId);
     if (!hProcess)
     {
-        return EndTask(hWnd, fShutDown, fForce);
+        return EPEndTask_CallOriginal(L"OpenProcess failed", GetLastError(), hWnd, fShutDown, fForce);
     }
 
     if (!PostMessageW(hWnd, WM_CLOSE, 0, 0))
     {
+        DWORD dwError = GetLastError();
         CloseHandle(hProcess);
-        return EndTask(hWnd, fShutDown, fForce);
+        return EPEndTask_CallOriginal(L"posting WM_CLOSE failed", dwError, hWnd, fShutDown, fForce);
     }
 
     BOOL bHandled = FALSE;
     DWORD dwHiddenFor = 0;
+    ULONGLONG ullStart = GetTickCount64();
     for (DWORD dwElapsed = 0; dwElapsed < EPENDTASK_CLOSE_TIMEOUT + EPENDTASK_HIDDEN_GRACE; dwElapsed += EPENDTASK_POLL_INTERVAL)
     {
         if (WaitForSingleObject(hProcess, EPENDTASK_POLL_INTERVAL) == WAIT_OBJECT_0 || !EPEndTask_IsSameWindow(hWnd, dwProcessId))
         {
             // The app has exited, or it has really closed the window and may still be saving its state
+            EPEndTask_Log(L"  RESULT: the app closed the window or exited by itself after %llu ms", GetTickCount64() - ullStart);
             bHandled = TRUE;
             break;
         }
         if (IsWindowVisible(hWnd))
         {
+            if (dwHiddenFor)
+            {
+                EPEndTask_Log(L"  The window became visible again after %llu ms", GetTickCount64() - ullStart);
+            }
             dwHiddenFor = 0;
             if (dwElapsed >= EPENDTASK_CLOSE_TIMEOUT)
             {
                 break;
             }
             continue;
+        }
+        if (!dwHiddenFor)
+        {
+            EPEndTask_Log(L"  The window was hidden after %llu ms", GetTickCount64() - ullStart);
         }
         dwHiddenFor += EPENDTASK_POLL_INTERVAL;
         if (dwHiddenFor < EPENDTASK_HIDDEN_GRACE)
@@ -4189,7 +4347,13 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
             && EPEndTask_IsSameWindow(hWnd, dwProcessId)
             && !IsWindowVisible(hWnd))
         {
-            TerminateProcess(hProcess, 1);
+            BOOL bTerminated = TerminateProcess(hProcess, 1);
+            EPEndTask_Log(L"  RESULT: the app hid its window, TerminateProcess returned %d (error %lu)", bTerminated, bTerminated ? 0 : GetLastError());
+        }
+        else
+        {
+            EPEndTask_LogWindows(L"after hiding", dwProcessId);
+            EPEndTask_Log(L"  RESULT: the app hid its window, but was left running (it has other windows, or is busy)");
         }
         bHandled = TRUE;
         break;
@@ -4198,11 +4362,18 @@ BOOL WINAPI EPTaskbar_EndTaskHook(HWND hWnd, BOOL fShutDown, BOOL fForce)
     if (!bHandled && (!IsWindowEnabled(hWnd) || EPEndTask_HasOtherWindows(hWnd, dwProcessId)))
     {
         // The app is most likely asking whether to save, so leave the decision to the user
+        EPEndTask_LogWindows(L"after waiting", dwProcessId);
+        EPEndTask_Log(L"  RESULT: left to the user, the app seems to be showing a prompt");
         bHandled = TRUE;
     }
 
     CloseHandle(hProcess);
-    return bHandled ? TRUE : EndTask(hWnd, fShutDown, fForce);
+    if (bHandled)
+    {
+        return TRUE;
+    }
+    EPEndTask_LogWindows(L"after waiting", dwProcessId);
+    return EPEndTask_CallOriginal(L"the window is still visible after WM_CLOSE", 0, hWnd, fShutDown, fForce);
 }
 #endif
 #pragma endregion
@@ -11846,7 +12017,7 @@ DWORD Inject(BOOL bIsExplorer)
         }
 
         VnPatchIAT(hMyTaskbar, "user32.dll", "DeleteMenu", explorer_DeleteMenu);
-        VnPatchIAT(hMyTaskbar, "user32.dll", "EndTask", EPTaskbar_EndTaskHook);
+        EPEndTask_LogStartup(VnPatchIAT(hMyTaskbar, "user32.dll", "EndTask", EPTaskbar_EndTaskHook));
         VnPatchIAT(hMyTaskbar, "user32.dll", "LoadMenuW", explorer_LoadMenuW);
         VnPatchIAT(hMyTaskbar, "user32.dll", "SendMessageW", explorer_SendMessageW);
         VnPatchIAT(hMyTaskbar, "user32.dll", "SetRect", explorer_SetRect);
